@@ -1,0 +1,15 @@
+# What build.cmd makes (source\build.cmd builds it all from source\): the player and what
+# .NET needs next to it. Microsoft.Windows.SDK.NET.dll alone is 27 MB.
+/PfMusic.exe
+/PfMusic.dll
+/PfMusic.deps.json
+/PfMusic.runtimeconfig.json
+/WinRT.Runtime.dll
+/Microsoft.Windows.SDK.NET.dll
+/source/bin/
+/source/obj/
+/source/out/
+
+# What the player writes while it runs: the folder it plays, the covers it took out of songs.
+/settings.txt
+/cover-*.*

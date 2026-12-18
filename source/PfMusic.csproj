@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- PfMusic, the music player of a PecoFence script fence. build.cmd publishes it into the
+       folder above this one. It needs the .NET 10 runtime (the SDK builds it) and nothing else:
+       the player is Windows' own (Windows.Media.Playback), reached through the projection of
+       the .NET SDK. The version of that projection is the one the NuGet cache had offline. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <WindowsSdkPackageVersion>10.0.26100.68-preview</WindowsSdkPackageVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>PfMusic</AssemblyName>
+    <RootNamespace>PfMusic</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>音乐播放器</Product>
+    <Description>PecoFence 脚本栅栏的音乐播放器：随机循环播放一个文件夹里的音乐，并向 Windows 登记系统媒体会话。</Description>
+    <Company></Company>
+    <Authors>local</Authors>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <!-- Only a self-contained app may be trimmed; this one uses the installed .NET runtime, so
+         Microsoft.Windows.SDK.NET.dll stays whole (27 MB). A later .NET may run it too. -->
+    <RollForward>LatestMajor</RollForward>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+</Project>
