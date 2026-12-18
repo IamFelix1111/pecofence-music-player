@@ -13,6 +13,7 @@ static class Words
         ["noMusic"] = ["No music in this folder", "这个文件夹里没有音乐", "這個資料夾裡沒有音樂"],
         ["unreadable"] = ["This folder cannot be read", "读不到这个文件夹", "讀不到這個資料夾"],
         ["reading"] = ["Reading the folder…", "正在读取文件夹…", "正在讀取資料夾…"],
+        ["opening"] = ["Opening…", "正在打开…", "正在開啟…"],
         ["failed"] = ["Could not play, skipped:", "无法播放，已跳过：", "無法播放，已略過："],
         ["cut"] = ["A large folder: read in part", "文件夹较大，只读取了一部分", "資料夾較大，只讀取了一部分"],
         ["toggle"] = ["Play or pause", "播放 / 暂停", "播放 / 暫停"],
