@@ -911,21 +911,25 @@ internal static class Program
                 if (double.IsNaN(all) || double.IsInfinity(all) || all < 0) all = 0;
                 bool live = playing;
 
-                // The song: its cover, its title, and under that the artist or the folder
-                // (while it opens: that it opens).
+                // The song: its cover and its title; under that, in grey, the artist or the
+                // folder (while it opens: that it opens), and at the end where it is and how
+                // long it is. The time has a cell of a set width, so that the grey text is not
+                // cut differently from one second to the next; the progress has its own row.
                 var top = new List<string>();
                 if (song.Cover is not null) top.Add(Cell("", ("image", song.Cover), ("height", "56"), ("width", "56")));
-                top.Add(Cell(song.Title, ("fill", "true"), ("bold", "true")));
-                string sub = all <= 0 ? Words.Get("opening") : song.Sub;
-                if (sub.Length > 0) top.Add(Cell(sub, ("fill", "true"), ("under", "true"), ("color", "gray")));
+                top.Add(Cell(song.Title, ("fill", "true"), ("bold", "true"), ("tooltip", song.Path)));
                 text.AppendLine(Cells([.. top]));
-
-                // How far: the time, the progress, the length.
-                string part = (all > 0 ? Math.Clamp(at / all, 0, 1) : 0).ToString("F4", CultureInfo.InvariantCulture);
+                string sub = all <= 0 ? Words.Get("opening") : song.Sub;
+                string soFar = Clock(at), whole = all > 0 ? Clock(all) : "-:--";
+                var grey = new List<(string Key, string Value)> { ("fill", "true"), ("color", "gray") };
+                if (sub.Length > 0) grey.Add(("tooltip", sub));
                 text.AppendLine(Cells(
-                    Cell(Clock(at), ("width", "44")),
-                    Cell("", ("slider", part), ("action", "seek"), ("tooltip", Words.Get("seek"))),
-                    Cell(all > 0 ? Clock(all) : "-:--", ("width", "44"), ("align", "right"))));
+                    Cell(sub, [.. grey]),
+                    Cell(soFar + " / " + whole, ("width", soFar.Length > 5 || whole.Length > 5 ? "96" : "84"), ("align", "right"))));
+
+                // How far: the progress, over the whole row.
+                string part = (all > 0 ? Math.Clamp(at / all, 0, 1) : 0).ToString("F4", CultureInfo.InvariantCulture);
+                text.AppendLine(Cells(Cell("", ("slider", part), ("action", "seek"), ("tooltip", Words.Get("seek")))));
 
                 // The buttons: back, play or pause, on; then, at the right, the folder and another folder.
                 var buttons = new List<string>
