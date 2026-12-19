@@ -53,6 +53,9 @@ internal static class Program
     static Song? refused;                     // the song a deck would not open ahead
     static bool playing;                      // started, and not paused
     static long lastScreen;
+    static long begun;                        // the start of this program, in tick counts
+    static long holdUntil;                    // no song decoded elsewhere is opened before then (`HoldUntil`)
+    static int retried;                       // a song that would not play just after the start was put on once more
 
     // The players, made when there is a song to put in one: a fence without a folder is not in
     // Windows' list of players. `active` plays; `waiting` has the song that comes next open in
@@ -97,6 +100,8 @@ internal static class Program
         public double Start;              // where to begin it once it is open
         public MediaPlaybackState State;  // as `Watch` saw it last
         public long PausedSince;          // when `Watch` first saw it paused (tick count); 0: not
+        public bool ToldPlaying;          // its song's details were told to Windows since it began to play
+        public long FailedAt;             // when its song last failed (tick count)
 
         public Deck() : this(++decksMade) { }
     }
@@ -127,6 +132,9 @@ internal static class Program
             fenceTag = id.Replace("-", "")[..6];
 
         folder = ReadFolder();
+        begun = Environment.TickCount64;
+        holdUntil = HoldUntil();
+        Log("begins" + (holdUntil > begun ? " (right after another run: such songs wait)" : ""));
         if (folder is not null) _ = Open(folder, autoPlay, true);
         else Screen();                                 // nothing chosen yet: the fence says so
         new Thread(ReadInput) { IsBackground = true }.Start();
@@ -163,6 +171,7 @@ internal static class Program
             catch (Exception e) { Log("action " + line + " failed: " + e.Message); }
         }
         SaveState();
+        Log("ends");
         Environment.Exit(0);
     }
 
@@ -199,14 +208,64 @@ internal static class Program
         player.MediaEnded += (_, _) => { if (ReferenceEquals(deck, active)) Task.Run(Next); };
         player.MediaFailed += (_, e) =>
         {
-            if (ReferenceEquals(deck, active)) Failed(e.ErrorMessage);
-            else
+            // One failure comes as two events: the song, and what is left of it when it goes.
+            long now = Environment.TickCount64;
+            if (now - deck.FailedAt < 1500) return;
+            deck.FailedAt = now;
+            if (!ReferenceEquals(deck, active))
             {
                 refused = deck.Song;                 // the song opened ahead is no good
                 Empty(deck);
+                return;
             }
+            string why = e.ErrorMessage;
+            try { why += $" [{e.Error}]"; } catch (Exception) { }
+            // A song that fails seconds after this program began, just after another one of it
+            // ended, ran into what `HoldUntil` tells of (over by now): the same song once more,
+            // from where it was, and nothing in the fence about it.
+            int index;
+            bool go;
+            lock (Gate) { index = current; go = playing; }
+            if (index >= 0 && now - begun < 20_000 && Interlocked.Exchange(ref retried, 1) == 0)
+            {
+                double at = deck.Player.PlaybackSession.Position.TotalSeconds;
+                Log(deck.Song?.Path + " would not play just after the start (" + why + "); put on once more");
+                Task.Run(() => Load(index, go, double.IsNaN(at) || at < 0 ? 0 : at));
+                return;
+            }
+            Failed(why);
         };
         return deck;
+    }
+
+    // The decoder of an .ogg, .oga, .opus or .weba file is not in this program: Windows runs it
+    // in a process of its own (the Store's "Web Media Extensions"). When this program ends with
+    // such a song open, that decoder goes five seconds later, and takes whatever has such a song
+    // open then, playing or paused. PecoFence does just that when it starts the fence's script
+    // again at once (the fence is refreshed, or PecoFence starts again): the first song would
+    // stop with a decoding error. So, when this program began right after another one of it
+    // ended -- its state file, written all the while a song is open, says so -- the first of
+    // such songs waits until that is over. Tick counts, 0 when there is nothing to wait for.
+    static long HoldUntil()
+    {
+        try
+        {
+            var written = File.GetLastWriteTimeUtc(Path.Combine(dataDir, "state.txt"));
+            if ((DateTime.UtcNow - written).TotalSeconds < 7) return begun + 7000;
+        }
+        catch (Exception) { }
+        return 0;
+    }
+
+    static bool Elsewhere(string path) =>
+        Path.GetExtension(path).ToLowerInvariant() is ".ogg" or ".oga" or ".opus" or ".weba";
+
+    // Before such a song is opened: what is left of that wait, when this program began in one.
+    static async Task WaitOut(string path)
+    {
+        if (!Elsewhere(path)) return;
+        long left = holdUntil - Environment.TickCount64;
+        if (left > 0) await Task.Delay((int)left);
     }
 
     // Looks at the two players five times a second: a player's state-change event does not come
@@ -259,11 +318,18 @@ internal static class Program
             }
             else deck.PausedSince = 0;
         }
+        // A song that begins has Windows take what its file says of itself again, which leaves
+        // out what was told of it before that moment (a cover read fast): it is told once more.
+        if (state == MediaPlaybackState.Playing && deck.Song is { Described: true } && !deck.ToldPlaying)
+        {
+            deck.ToldPlaying = true;
+            _ = TellWindows(deck);
+        }
         if (changed) Screen();
     }
 
     // `deck`'s song is open: it begins where it was told to (not in its last seconds, which
-    // would end at once).
+    // would end at once). From here its place is written down (`SaveState`).
     static void Opened(Deck deck)
     {
         deck.Open = true;
@@ -272,7 +338,9 @@ internal static class Program
             double all = deck.Player.NaturalDuration.TotalSeconds;
             if (!(deck.Start > all - 3)) deck.Player.Position = TimeSpan.FromSeconds(deck.Start);
             deck.Start = 0;
+            TellTime(deck);
         }
+        SaveState();
         if (ReferenceEquals(deck, active)) Screen();
     }
 
@@ -285,6 +353,7 @@ internal static class Program
         deck.Load = 0;
         deck.State = MediaPlaybackState.None;
         deck.PausedSince = 0;
+        deck.ToldPlaying = false;
         try { deck.Player.Source = null; } catch (Exception) { }
     }
 
@@ -417,9 +486,18 @@ internal static class Program
         // Two songs opening at once take the longer for it: what the other player was opening
         // ahead, and is not what is wanted now, is dropped.
         if (waiting is { Open: false, Song: not null } busy) Empty(busy);
+        deck.Song = song;                          // the fence shows it from here on
+        deck.Load = mine;
+        deck.Open = false;
+        deck.Start = at;
+        deck.State = MediaPlaybackState.None;
+        deck.PausedSince = 0;
+        deck.ToldPlaying = false;
         Screen();
         try
         {
+            await WaitOut(song.Path);
+            if (mine != epoch) return;                 // another song was asked for meanwhile
             var file = await StorageFile.GetFileFromPathAsync(song.Path);
             if (mine != epoch) return;                 // another song was asked for meanwhile
             var item = new MediaPlaybackItem(MediaSource.CreateFromStorageFile(file));
@@ -432,12 +510,6 @@ internal static class Program
             if (mine != epoch) return;
             lock (Gate) { play = playing; }            // paused while the song loaded: it stays paused
             deck.Player.CommandManager.IsEnabled = true;
-            deck.Song = song;
-            deck.Load = mine;
-            deck.Open = false;
-            deck.Start = at;
-            deck.State = MediaPlaybackState.None;
-            deck.PausedSince = 0;
             deck.Player.Source = item;
             if (play) deck.Player.Play();
             if (!song.Described) _ = Describe(deck, file, song);
@@ -469,6 +541,7 @@ internal static class Program
         if (at > 1) player.Position = TimeSpan.FromSeconds(at);
         if (play) player.Play();
         else player.Pause();
+        if (!play) TellTime(deck);
         if (old is not null)
         {
             old.Player.CommandManager.IsEnabled = false;   // ... and the other's ended
@@ -498,6 +571,8 @@ internal static class Program
         var song = songs[index];
         try
         {
+            await WaitOut(song.Path);
+            if (ticket != prefetches || !ReferenceEquals(deck, waiting)) return;
             var file = await StorageFile.GetFileFromPathAsync(song.Path);
             if (ticket != prefetches || !ReferenceEquals(deck, waiting)) return;
             var item = new MediaPlaybackItem(MediaSource.CreateFromStorageFile(file));
@@ -546,20 +621,28 @@ internal static class Program
         // A picture file in the song's folder, else a picture inside the song (a file without
         // one gives Windows' note icon instead, which is no cover).
         StorageFile? picture = null;
-        foreach (var candidate in PictureCandidates(song.Path))
+        try
         {
-            if (!File.Exists(candidate)) continue;
-            picture = await StorageFile.GetFileFromPathAsync(candidate);
-            break;
+            foreach (var candidate in PictureCandidates(song.Path))
+            {
+                if (!File.Exists(candidate)) continue;
+                picture = await StorageFile.GetFileFromPathAsync(candidate);
+                break;
+            }
         }
+        catch (Exception e) { Log("cannot read the picture next to " + song.Path + ": " + e.Message); }
         string? shown = picture?.Path;
         if (picture is null)
         {
-            StorageItemThumbnail? thumb = await file.GetThumbnailAsync(ThumbnailMode.MusicView, 256);
-            using (thumb)
+            try
             {
-                if (thumb is not null && thumb.Type == ThumbnailType.Image) shown = await KeepCover(thumb);
+                StorageItemThumbnail? thumb = await file.GetThumbnailAsync(ThumbnailMode.MusicView, 256);
+                using (thumb)
+                {
+                    if (thumb is not null && thumb.Type == ThumbnailType.Image) shown = await KeepCover(thumb);
+                }
             }
+            catch (Exception e) { Log("cannot read a picture out of " + song.Path + ": " + e.Message); }
         }
         if (deck.Load != ticket) return;
 
@@ -591,6 +674,7 @@ internal static class Program
             update.MusicProperties.AlbumTitle = tags.Album;
             update.Thumbnail = song.Cover is null ? null : RandomAccessStreamReference.CreateFromFile(await StorageFile.GetFileFromPathAsync(song.Cover));
             update.Update();
+            Log("told Windows: '" + tags.Title + "', cover " + (song.Cover is null ? "none" : song.Cover));
         }
         catch (Exception e) { Log("cannot tell Windows more about " + song.Path + ": " + e.Message); }
     }
@@ -714,8 +798,12 @@ internal static class Program
             live = playing;
             playing = !live;                           // `Watch` puts it right if the player does not follow
         }
-        if (live) deck.Player.Pause();
-        else deck.Player.Play();
+        if (live)
+        {
+            deck.Player.Pause();
+            if (deck.Open) TellTime(deck);           // not open yet: there is no place to tell
+        }
+        else deck.Player.Play();                     // no song in it yet: the one on its way begins as `playing` says
         Screen();
     }
 
@@ -726,7 +814,26 @@ internal static class Program
         double all = deck.Player.PlaybackSession.NaturalDuration.TotalSeconds;
         if (double.IsNaN(all) || all <= 0) return;
         deck.Player.Position = TimeSpan.FromSeconds(Math.Clamp(fraction, 0, 1) * all);
+        TellTime(deck);
         Screen();
+    }
+
+    // Where the song in the playing deck is, to Windows' media session. The player reports that
+    // by itself while the song plays, but not after a seek of ours in a paused one: Windows'
+    // media flyout, and anything else that reads the session, would tell where it was before.
+    static void TellTime(Deck deck)
+    {
+        try
+        {
+            var time = new SystemMediaTransportControlsTimelineProperties
+            {
+                StartTime = TimeSpan.Zero,
+                EndTime = deck.Player.PlaybackSession.NaturalDuration,
+                Position = deck.Player.Position,        // Windows notes when this was told
+            };
+            deck.Player.SystemMediaTransportControls.UpdateTimelineProperties(time);
+        }
+        catch (Exception e) { Log("cannot tell Windows where the song is: " + e.Message); }
     }
 
     // `song` would not play: said in the fence, written to the log, and on to another.
@@ -797,8 +904,8 @@ internal static class Program
             else
             {
                 var session = deck.Player.PlaybackSession;
-                double at = session.Position.TotalSeconds;
-                // Not open yet: what the player tells is nothing, or the last song's.
+                // Not open yet: nothing to tell (the player may hold the song before still).
+                double at = deck.Open ? session.Position.TotalSeconds : 0;
                 double all = deck.Open ? session.NaturalDuration.TotalSeconds : 0;
                 if (double.IsNaN(at) || at < 0) at = 0;
                 if (double.IsNaN(all) || double.IsInfinity(all) || all < 0) all = 0;
@@ -809,7 +916,7 @@ internal static class Program
                 var top = new List<string>();
                 if (song.Cover is not null) top.Add(Cell("", ("image", song.Cover), ("height", "56"), ("width", "56")));
                 top.Add(Cell(song.Title, ("fill", "true"), ("bold", "true")));
-                string sub = live && all <= 0 ? Words.Get("opening") : song.Sub;
+                string sub = all <= 0 ? Words.Get("opening") : song.Sub;
                 if (sub.Length > 0) top.Add(Cell(sub, ("fill", "true"), ("under", "true"), ("color", "gray")));
                 text.AppendLine(Cells([.. top]));
 
@@ -911,13 +1018,15 @@ internal static class Program
     }
 
     // settings.txt, next to the program: `folder=` and the path, for a hand that wants to change it.
+    // As that hand may write it: with the other kind of slash, in quotes. Windows' file interface
+    // takes backslashes only.
     static string? ReadFolder()
     {
         try
         {
             foreach (var line in File.ReadLines(Path.Combine(baseDir, "settings.txt")))
                 if (line.StartsWith("folder=", StringComparison.OrdinalIgnoreCase) && line[7..].Trim().Length > 0)
-                    return line[7..].Trim();
+                    return Path.GetFullPath(line[7..].Trim().Trim('"').Replace('/', Path.DirectorySeparatorChar));
         }
         catch (Exception) { }
         return null;
@@ -933,7 +1042,9 @@ internal static class Program
         catch (Exception e) { Log("cannot write settings.txt: " + e.Message); }
     }
 
-    // state.txt, in the fence's data folder: the song and the place to go on from.
+    // state.txt, in the fence's data folder: the song and the place to go on from. Written
+    // every five seconds while a song is open (and when one is opened): the file's age says
+    // whether a run of this program ended a moment ago (`HoldUntil`).
     static (string? Track, double Position) ReadState()
     {
         try
@@ -955,7 +1066,7 @@ internal static class Program
         var deck = active;
         string? track;
         lock (Gate) track = current >= 0 && current < songs.Count ? songs[current].Path : null;
-        if (deck is null || track is null) return;
+        if (deck is null || track is null || !deck.Open) return;    // nothing open: what is written is still right
         double at = deck.Player.PlaybackSession.Position.TotalSeconds;
         if (double.IsNaN(at) || at < 0) at = 0;
         try
@@ -976,7 +1087,7 @@ internal static class Program
             {
                 string path = Path.Combine(dataDir, "player.log");
                 if (File.Exists(path) && new FileInfo(path).Length > 256 * 1024) File.Delete(path);
-                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ", CultureInfo.InvariantCulture) + line + Environment.NewLine, new UTF8Encoding(false));
+                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff ", CultureInfo.InvariantCulture) + line + Environment.NewLine, new UTF8Encoding(false));
             }
         }
         catch (Exception) { }
