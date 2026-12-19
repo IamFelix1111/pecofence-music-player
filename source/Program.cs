@@ -1,13 +1,23 @@
-// PfMusic: a music player for a PecoFence script fence.
+// PfMusic: a music player for PecoFence script fences, in two parts.
 //
-// PecoFence runs MusicPlayer.cmd, which runs this program, and shows what it prints as the rows
-// of a fence. A click on a button, or the progress slider let go, comes back as a line on
-// standard input (`next`, `toggle`, `prev`, `pick`, `seek:0.3700`). The sound goes through
-// Windows' own player (Windows.Media.Playback), so Windows holds a system media session for it:
-// the media keys and the media box at the top-left of the screen show the song and control it,
-// as for any other player.
+// The fence's script is the part PecoFence runs (MusicPlayer.cmd runs this program): it shows
+// what the player writes in the fence's data folder as the rows of the fence, and what a click
+// on a button, or the progress slider let go, sends on standard input (`next`, `toggle`,
+// `prev`, `pick`, `seek:0.3700`) it writes to the player as a command. It starts the player
+// when there is none, and tells it each second that the fence is still there.
+//
+// The player is a second run of this program (`--player`), one for a fence, under a name of the
+// fence's own: what a fence starts is not in the job PecoFence ends with the fence's script, so
+// a fence that is refreshed loses nothing, and the player ends by itself once its fence has not
+// been heard of for half a minute. It plays through Windows' own player (Windows.Media.Playback),
+// so Windows holds a system media session for it: the media keys and the media box at the
+// top-left of the screen show the song and control it, as for any other player.
+//
+// What the two tell each other is in the fence's data folder (`PECOFENCE_DATA`): `now.json` from
+// the player, `commands.txt` and `fence.txt` from the fence.
 
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using Windows.Media;
 using Windows.Media.Core;
@@ -19,7 +29,7 @@ using Windows.Storage.Streams;
 
 namespace PfMusic;
 
-internal static class Program
+internal static partial class Program
 {
     // What Windows plays by itself, and with the "Web Media Extensions" (.ogg, .oga, .opus).
     static readonly string[] Sound = [".mp3", ".m4a", ".m4b", ".aac", ".wav", ".flac", ".ogg", ".oga", ".opus", ".wma", ".weba", ".mka"];
@@ -63,11 +73,11 @@ internal static class Program
     static Deck? active, waiting;
     static int decksMade;
     static int coverNumber;
-    static string baseDir = "", dataDir = "", fenceTag = "0";
+    static string homeDir = "", dataDir = "", fenceTag = "0";   // the program's folder; the fence's data folder
     static bool muted, autoPlay;
-    static StreamWriter? output;
-    static Timer? saving;
-    static Timer? watching;
+    static int gone = 30;                     // the player ends after so many seconds without its fence
+    static long done;                         // the player: the number of the last command carried out
+    static Timer? saving, watching, talking;  // the place is written down; the players are looked at; the fence is heard and answered
 
     // A song: its file, and what it is called: the file's name (its underscores read as spaces)
     // until its tags were read.
@@ -108,71 +118,55 @@ internal static class Program
 
     static int Main(string[] args)
     {
+        // For tries: without sound; playing at once; the player not waiting `--gone` seconds
+        // for its fence.
         foreach (var arg in args)
         {
-            if (arg == "--muted") muted = true;       // a try without sound
-            if (arg == "--play") autoPlay = true;     // starts playing at once
+            if (arg == "--muted") muted = true;
+            if (arg == "--play") autoPlay = true;
         }
-        // UTF-8 whatever the console's code page is: PecoFence reads a fence's rows as UTF-8.
-        try
+        for (int i = 0; i + 1 < args.Length; i++)
         {
-            output = new StreamWriter(Console.OpenStandardOutput(), new UTF8Encoding(false)) { AutoFlush = true };
+            if (args[i] == "--home") homeDir = args[i + 1];
+            if (args[i] == "--data") dataDir = args[i + 1];
+            if (args[i] == "--gone" && int.TryParse(args[i + 1], out var seconds)) gone = seconds;
         }
-        catch (Exception)
-        {
-            return 1;
-        }
-        Words.Set(Environment.GetEnvironmentVariable("PECOFENCE_LANGUAGE"));
-        baseDir = AppContext.BaseDirectory;
-        dataDir = Environment.GetEnvironmentVariable("PECOFENCE_DATA") is { Length: > 0 } place
-            ? place
+        // The player is told both; the fence's script is where the program is and gets the
+        // fence's data folder from PecoFence.
+        homeDir = homeDir.Length > 0 ? homeDir : AppContext.BaseDirectory;
+        dataDir = dataDir.Length > 0 ? dataDir
+            : Environment.GetEnvironmentVariable("PECOFENCE_DATA") is { Length: > 0 } place ? place
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PfMusic");
         try { Directory.CreateDirectory(dataDir); } catch (Exception) { }
-        if (Environment.GetEnvironmentVariable("PECOFENCE_FENCE") is { Length: > 0 } id)
-            fenceTag = id.Replace("-", "")[..6];
-
-        folder = ReadFolder();
-        begun = Environment.TickCount64;
-        holdUntil = HoldUntil();
-        Log("begins" + (holdUntil > begun ? " (right after another run: such songs wait)" : ""));
-        if (folder is not null) _ = Open(folder, autoPlay, true);
-        else Screen();                                 // nothing chosen yet: the fence says so
-        new Thread(ReadInput) { IsBackground = true }.Start();
-        saving = new Timer(_ => SaveState(), null, 5000, 5000);
-        watching = new Timer(Watch, null, 200, 200);
-        Thread.Sleep(Timeout.Infinite);
-        return 0;
+        // Six signs of the fence's id: they name its player (`PlayerExe`).
+        fenceTag = Environment.GetEnvironmentVariable("PECOFENCE_FENCE") is { Length: > 0 } id ? id.Replace("-", "")[..6] : Tag(dataDir);
+        Words.Set(Environment.GetEnvironmentVariable("PECOFENCE_LANGUAGE"));
+        return args.Contains("--player") ? RunPlayer() : RunFence(args);
     }
 
-    // What the fence's buttons and slider send, one line each; the end of the input is the end
-    // of the fence.
-    static void ReadInput()
+    static string Tag(string text)
     {
-        var input = new StreamReader(Console.OpenStandardInput(), new UTF8Encoding(false));
-        string? line;
-        while ((line = input.ReadLine()) is not null)
-        {
-            line = line.Trim();
-            try
-            {
-                switch (line)
-                {
-                    case "toggle": Toggle(); break;
-                    case "next": Next(); break;
-                    case "prev": Previous(); break;
-                    case "pick": _ = ChooseFolder(); break;
-                    default:
-                        if (line.StartsWith("seek:", StringComparison.Ordinal)
-                            && double.TryParse(line.AsSpan(5), NumberStyles.Float, CultureInfo.InvariantCulture, out var fraction))
-                            Seek(fraction);
-                        break;
-                }
-            }
-            catch (Exception e) { Log("action " + line + " failed: " + e.Message); }
-        }
-        SaveState();
-        Log("ends");
-        Environment.Exit(0);
+        uint hash = 2166136261;
+        foreach (char c in text.ToUpperInvariant()) hash = (hash ^ c) * 16777619;
+        return hash.ToString("x6");
+    }
+
+    // The player: plays, answers the fence's commands, writes what is on (`View`), and ends
+    // once its fence has not been heard of for a while (`FenceGone`).
+    static int RunPlayer()
+    {
+        begun = Environment.TickCount64;
+        playerBegan = Awake();
+        holdUntil = HoldUntil();
+        Log("player begins" + (holdUntil > begun ? " (right after another run: such songs wait)" : ""));
+        folder = ReadFolder();
+        if (folder is not null) _ = Open(folder, autoPlay, true);
+        else Screen();                                 // nothing chosen yet: the fence says so
+        saving = new Timer(_ => SaveState(), null, 5000, 5000);
+        watching = new Timer(Watch, null, 200, 200);
+        talking = new Timer(Talk, null, 50, 50);
+        Thread.Sleep(Timeout.Infinite);
+        return 0;
     }
 
     // The deck that plays, and the other one, both made. The media session (what makes the
@@ -713,9 +707,9 @@ internal static class Program
             shown = active?.Song?.Cover;
             number = ++coverNumber % 10;
         }
-        foreach (var old in Directory.GetFiles(baseDir, "cover-" + fenceTag + "-*"))
+        foreach (var old in Directory.GetFiles(dataDir, "cover-" + fenceTag + "-*"))
             if (!string.Equals(old, shown, StringComparison.OrdinalIgnoreCase)) File.Delete(old);
-        string path = Path.Combine(baseDir, "cover-" + fenceTag + "-" + number + Kind(thumb.ContentType));
+        string path = Path.Combine(dataDir, "cover-" + fenceTag + "-" + number + Kind(thumb.ContentType));
         using (var write = File.Create(path))
             await thumb.AsStreamForRead().CopyToAsync(write);    // the thumbnail is the stream
         return path;
@@ -861,94 +855,39 @@ internal static class Program
         if (song is not null) Skip(song, new Exception(message));
     }
 
-    // The folder dialog; a folder that is chosen is remembered and played at once.
-    static async Task ChooseFolder()
+    // A folder the fence chose (`ChooseFolder`): remembered as this fence's, and played at once.
+    static async Task SetFolder(string chosen)
     {
-        string? start;
-        lock (Gate) start = folder;
-        string? chosen = FolderDialog.Pick(Words.Get("dialogTitle"), start);
-        if (chosen is null) return;
         WriteFolder(chosen);
         lock (Gate) folder = chosen;
         await Open(chosen, true, false);
     }
 
-    // What the fence shows, whole each time: a `~~~` line makes PecoFence drop what was there.
+    // What is on, for the fence: written whole each time it changes (`View`, `WriteView`).
+    static int version;
     static void Screen()
     {
-        if (output is null) return;
-        var text = new StringBuilder("~~~\n");
+        lastScreen = Environment.TickCount64;      // `PositionChanged` comes far more often than this
+        View view;
+        long carried = Interlocked.Read(ref done);
         lock (Gate)
         {
-            lastScreen = Environment.TickCount64;
             var deck = active;
-            if (folder is null)
-            {
-                text.AppendLine(Plain(Words.Get("noFolder"), "gray"));
-                text.AppendLine(Cells(Cell(Words.Get("pick"), ("action", "pick"))));
-            }
-            else if (scanning)
-            {
-                text.AppendLine(Plain(Words.Get("reading"), "gray"));
-            }
-            else if (songs.Count == 0)
-            {
-                bool problem = notice is not null;
-                text.AppendLine(Plain(notice ?? Words.Get("noMusic"), problem ? "red" : "gray"));
-                text.AppendLine(Cells(Cell(Words.Get("pick"), ("action", "pick"), ("tooltip", Words.Get("dialogTitle"))), Cell(Words.Get("open"), ("open", folder))));
-            }
-            else if (deck?.Song is not { } song)
-            {
-                text.AppendLine(Plain(Words.Get("reading"), "gray"));
-            }
-            else
+            // Not open yet: nothing to tell (the player may hold the song before still).
+            double at = 0, all = 0;
+            if (deck is { Open: true, Song: not null })
             {
                 var session = deck.Player.PlaybackSession;
-                // Not open yet: nothing to tell (the player may hold the song before still).
-                double at = deck.Open ? session.Position.TotalSeconds : 0;
-                double all = deck.Open ? session.NaturalDuration.TotalSeconds : 0;
-                if (double.IsNaN(at) || at < 0) at = 0;
-                if (double.IsNaN(all) || double.IsInfinity(all) || all < 0) all = 0;
-                bool live = playing;
-
-                // The song: its cover and its title; under that, in grey, the artist or the
-                // folder (while it opens: that it opens), and at the end where it is and how
-                // long it is. The time has a cell of a set width, so that the grey text is not
-                // cut differently from one second to the next; the progress has its own row.
-                var top = new List<string>();
-                if (song.Cover is not null) top.Add(Cell("", ("image", song.Cover), ("height", "56"), ("width", "56")));
-                top.Add(Cell(song.Title, ("fill", "true"), ("bold", "true"), ("tooltip", song.Path)));
-                text.AppendLine(Cells([.. top]));
-                string sub = all <= 0 ? Words.Get("opening") : song.Sub;
-                string soFar = Clock(at), whole = all > 0 ? Clock(all) : "-:--";
-                var grey = new List<(string Key, string Value)> { ("fill", "true"), ("color", "gray") };
-                if (sub.Length > 0) grey.Add(("tooltip", sub));
-                text.AppendLine(Cells(
-                    Cell(sub, [.. grey]),
-                    Cell(soFar + " / " + whole, ("width", soFar.Length > 5 || whole.Length > 5 ? "96" : "84"), ("align", "right"))));
-
-                // How far: the progress, over the whole row.
-                string part = (all > 0 ? Math.Clamp(at / all, 0, 1) : 0).ToString("F4", CultureInfo.InvariantCulture);
-                text.AppendLine(Cells(Cell("", ("slider", part), ("action", "seek"), ("tooltip", Words.Get("seek")))));
-
-                // The buttons: back, play or pause, on; then, at the right, the folder and another folder.
-                var buttons = new List<string>
-                {
-                    Cell(SkipBack, ("action", "prev"), ("tooltip", Words.Get("prev"))),
-                    Cell(live ? PauseIcon : PlayIcon, ("action", "toggle"), ("tooltip", Words.Get("toggle"))),
-                    Cell(SkipForward, ("action", "next"), ("tooltip", Words.Get("next"))),
-                    Cell("", ("fill", "true")),
-                };
-                if (folder.Length <= 150) buttons.Add(Cell(FolderIcon, ("open", folder), ("tooltip", Words.Get("open"))));
-                buttons.Add(Cell(EditIcon, ("action", "pick"), ("tooltip", Words.Get("dialogTitle"))));
-                text.AppendLine(Cells([.. buttons]));
+                at = session.Position.TotalSeconds;
+                all = session.NaturalDuration.TotalSeconds;
             }
-            // From here the rows scroll; those above stay.
-            text.AppendLine("| hidden=true pane=1");
-            if (notice is not null && current >= 0) text.AppendLine(Plain(notice, "red"));
-            if (cut && current >= 0) text.AppendLine(Plain(Words.Get("cut"), "gray"));
+            if (double.IsNaN(at) || at < 0) at = 0;
+            if (double.IsNaN(all) || double.IsInfinity(all) || all < 0) all = 0;
+            view = new View(++version, folder, scanning, songs.Count, notice, cut, deck?.Song is not null,
+                deck?.Song?.Title ?? "", deck?.Song?.Sub ?? "", deck?.Song?.Path ?? "", deck?.Song?.Cover,
+                deck?.Open == true, playing, at, all, carried);
         }
-        try { output.Write(text.ToString()); } catch (Exception) { }
+        WriteView(view);
     }
 
     // A cell of a row of cells: its text, then, after one `|`, its `key="value"` pairs one
@@ -1021,18 +960,22 @@ internal static class Program
             : time.Minutes + ":" + time.Seconds.ToString("D2", CultureInfo.InvariantCulture);
     }
 
-    // settings.txt, next to the program: `folder=` and the path, for a hand that wants to change it.
-    // As that hand may write it: with the other kind of slash, in quotes. Windows' file interface
-    // takes backslashes only.
+    // settings.txt, `folder=` and the path, for a hand that wants to change it: the one in the
+    // fence's data folder is that fence's; without one, the one next to the program (a fence
+    // that chose nothing yet). As a hand may write it: with the other kind of slash, in quotes.
+    // Windows' file interface takes backslashes only.
     static string? ReadFolder()
     {
-        try
+        foreach (var file in new[] { Path.Combine(dataDir, "settings.txt"), Path.Combine(homeDir, "settings.txt") })
         {
-            foreach (var line in File.ReadLines(Path.Combine(baseDir, "settings.txt")))
-                if (line.StartsWith("folder=", StringComparison.OrdinalIgnoreCase) && line[7..].Trim().Length > 0)
-                    return Path.GetFullPath(line[7..].Trim().Trim('"').Replace('/', Path.DirectorySeparatorChar));
+            try
+            {
+                foreach (var line in File.ReadLines(file))
+                    if (line.StartsWith("folder=", StringComparison.OrdinalIgnoreCase) && line[7..].Trim().Length > 0)
+                        return Path.GetFullPath(line[7..].Trim().Trim('"').Replace('/', Path.DirectorySeparatorChar));
+            }
+            catch (Exception) { }
         }
-        catch (Exception) { }
         return null;
     }
 
@@ -1040,7 +983,7 @@ internal static class Program
     {
         try
         {
-            File.WriteAllText(Path.Combine(baseDir, "settings.txt"),
+            File.WriteAllText(Path.Combine(dataDir, "settings.txt"),
                 Words.Get("settings") + "\r\nfolder=" + path + "\r\n", new UTF8Encoding(false));
         }
         catch (Exception e) { Log("cannot write settings.txt: " + e.Message); }
