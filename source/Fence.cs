@@ -1,5 +1,6 @@
 // The two parts' talk, and the fence's script. See the head of Program.cs.
 
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -149,9 +150,12 @@ internal static partial class Program
         var last = ReadView();
         if (last is not null) sent = last.Done;
         else try { File.WriteAllText(CommandsPath, ""); } catch (Exception) { }
-        new Timer(_ => Beat(), null, 0, 1000);
-        Beat();
         new Thread(() => ReadFenceInput()) { IsBackground = true }.Start();
+
+        // Held in a field: a timer that nothing refers to is taken away by the collector, and the
+        // fence would stop saying it is there while it is -- its player would go.
+        beating = new Timer(_ => Beat(), null, 0, 1000);
+        Beat();
 
         long offSince = 0;                 // when the player was first seen off (awake time); 0: it is on
         bool launched = true;
@@ -165,6 +169,7 @@ internal static partial class Program
         while (true)
         {
             var view = ReadView();
+            KeepTitle(view);
             // Right after the computer wakes, the player's last sign is old by the clock while
             // it is there: a player seen off has three seconds to say it is on.
             long now = Awake();
@@ -192,6 +197,8 @@ internal static partial class Program
 
     static string Block(string rows) => "~~~\n" + rows + "| hidden=true pane=1\n";
 
+    static Timer? beating;               // the fence's "I am here", once a second
+
     static void Beat()
     {
         try { File.WriteAllText(FencePath, Environment.ProcessId.ToString(CultureInfo.InvariantCulture)); } catch (Exception) { }
@@ -202,6 +209,111 @@ internal static partial class Program
     {
         try { return (DateTime.UtcNow - File.GetLastWriteTimeUtc(PlayerPath)).TotalSeconds < 3; }
         catch (Exception) { return false; }
+    }
+
+    // Rolled up, the fence is only its title bar, and then it says what is on (paused or
+    // playing); open, it says what it always said. PecoFence keeps a fence's title and its
+    // rolled state in its configuration (`config.json`), and takes a new title from
+    // `pecofence-cli fence rename`. The state is read from the file (`FenceState`), the title
+    // is changed only when it should change: at a roll, at a song change while rolled, at an
+    // unroll. `title.txt` keeps the fence's own title for a script started while rolled.
+    static string baseTitle = "";         // the fence's own title, shown while it is open
+    static string titleSent = "";         // the title this fence last gave it
+    static long configStamp;              // `config.json` as last read: its write time and length
+    static bool infoKnown, infoRolled;    // ... and whether the fence was rolled up
+    static string infoTitle = "";         // ... and what its title was
+
+    static string ConfigPath => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "PecoFence", "config.json");
+
+    static bool FenceState()
+    {
+        try
+        {
+            var file = new FileInfo(ConfigPath);
+            if (!file.Exists) return false;
+            long stamp = file.LastWriteTimeUtc.Ticks ^ file.Length;
+            if (stamp != configStamp)
+            {
+                string text;
+                using (var stream = new FileStream(ConfigPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+                using (var reader = new StreamReader(stream, Encoding.UTF8))
+                    text = reader.ReadToEnd();
+                using var doc = JsonDocument.Parse(text);
+                bool found = false;
+                if (doc.RootElement.TryGetProperty("layouts", out var layouts) && layouts.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var layout in layouts.EnumerateArray())
+                    {
+                        if (!layout.TryGetProperty("fences", out var fences) || fences.ValueKind != JsonValueKind.Array) continue;
+                        foreach (var fence in fences.EnumerateArray())
+                        {
+                            if (!fence.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String || id.GetString() != fenceId) continue;
+                            infoRolled = fence.TryGetProperty("rolledUp", out var rolled) && rolled.ValueKind == JsonValueKind.True;
+                            infoTitle = fence.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String ? title.GetString() ?? "" : "";
+                            found = true;
+                        }
+                    }
+                }
+                infoKnown = found;
+                configStamp = stamp;
+            }
+            return infoKnown;
+        }
+        catch (Exception) { return false; }
+    }
+
+    static void KeepTitle(View? view)
+    {
+        if (fenceId.Length == 0 || !FenceState() || infoTitle.Length == 0) return;
+        if (baseTitle.Length == 0)
+        {
+            try { baseTitle = File.ReadAllText(Path.Combine(dataDir, "title.txt"), Encoding.UTF8).Trim(); } catch (Exception) { }
+            if (baseTitle.Length == 0) baseTitle = Words.Get("title");
+        }
+        bool song = view is { Song: true } && view.Title.Length > 0;
+        string want;
+        if (!infoRolled)
+        {
+            // Not the song title we gave it: renamed by hand, or seen open for the first time.
+            if (infoTitle != titleSent && !(song && infoTitle == view!.Title)) SetBaseTitle(infoTitle);
+            want = baseTitle;
+        }
+        else want = song ? view!.Title : baseTitle;
+        if (infoTitle != want) Rename(want);
+    }
+
+    static void SetBaseTitle(string title)
+    {
+        baseTitle = title;
+        try { File.WriteAllText(Path.Combine(dataDir, "title.txt"), title, new UTF8Encoding(false)); } catch (Exception) { }
+    }
+
+    static void Rename(string title)
+    {
+        try
+        {
+            string cli = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "WindowsApps", "pecofence-cli.exe");
+            var start = new ProcessStartInfo
+            {
+                FileName = File.Exists(cli) ? cli : "pecofence-cli.exe",
+                CreateNoWindow = true,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            start.ArgumentList.Add("fence");
+            start.ArgumentList.Add("rename");
+            start.ArgumentList.Add(fenceId);
+            start.ArgumentList.Add(title);
+            using var p = Process.Start(start);
+            if (p is null) return;
+            p.StandardOutput.ReadToEnd();
+            p.StandardError.ReadToEnd();
+            if (!p.WaitForExit(5000)) { try { p.Kill(); } catch (Exception) { } Log("rename: no answer"); return; }
+            if (p.ExitCode == 0) { titleSent = title; Log("title: " + title); }
+            else Log("rename failed (" + p.ExitCode + "): " + title);
+        }
+        catch (Exception e) { Log("rename: " + e.Message); }
     }
 
     static readonly object Sending = new();
@@ -289,15 +401,26 @@ internal static partial class Program
         catch (Exception) { return false; }
     }
 
-    // Starts the player with nothing of this process's: no handles (so no fence pipes) and no
-    // window. What the fence's script starts is not in the job PecoFence ends that script with,
-    // so the player goes on when the fence is refreshed, or rolled up.
+    // Starts the player outside this process's job. PecoFence puts the script it runs, and
+    // everything that script starts, in a job that is ended when the fence is refreshed, the
+    // fence deleted or PecoFence closed. Windows' own process launcher (WMI's
+    // Win32_Process.Create, asked through PowerShell) starts the player as a child of WmiPrvSE
+    // instead, outside that job: the music goes on through a fence refresh and a restart of
+    // PecoFence, and the player ends by itself `gone` seconds after the fence stops saying it
+    // is there. Where that does not work the player is started here, inside the job: playing,
+    // but not surviving a refresh.
     static bool LaunchPlayer(string exe, string[] args)
     {
         var command = new StringBuilder("\"" + exe + "\" --player");
         foreach (var arg in args)
             if (arg != "--player") command.Append(" \"").Append(arg.Replace("\"", "")).Append('"');
         command.Append(" --home \"").Append(homeDir.TrimEnd('\\', '/')).Append("\" --data \"").Append(dataDir.TrimEnd('\\', '/')).Append('"');   // no slash before a closing quote: Windows reads that as part of the quote
+        if (language.Length > 0) command.Append(" --language \"").Append(language.Replace("\"", "")).Append('"');
+        if (LaunchApart(command.ToString()))
+        {
+            Log("fence starts the player " + exe + " (apart from the fence's job)");
+            return true;
+        }
         var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>() };
         if (CreateProcessW(null, command, IntPtr.Zero, IntPtr.Zero, false, 0x08000200, IntPtr.Zero, homeDir, ref startup, out var process))
         {
@@ -308,6 +431,43 @@ internal static partial class Program
         }
         Log("cannot start the player: " + Marshal.GetLastWin32Error());
         return false;
+    }
+
+    // Win32_Process.Create with ShowWindow 0: the player is a console program, and without that
+    // its window would show. The command line goes to PowerShell as one string inside a script
+    // that is encoded whole, so that no shell reads its quotes again.
+    static bool LaunchApart(string command)
+    {
+        try
+        {
+            string ps = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (!File.Exists(ps)) return false;
+            string script =
+                "$c = '" + command.Replace("'", "''") + "'; " +
+                "$st = New-CimInstance -ClassName Win32_ProcessStartup -Property @{ ShowWindow = [uint16]0 } -ClientOnly; " +
+                "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $c; ProcessStartupInformation = $st }; " +
+                "if ($r.ReturnValue -eq 0) { exit 0 } else { exit 1 }";
+            var line = new StringBuilder("\"" + ps + "\" -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand " + Convert.ToBase64String(Encoding.Unicode.GetBytes(script)));
+            var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>() };
+            if (!CreateProcessW(null, line, IntPtr.Zero, IntPtr.Zero, false, 0x08000200, IntPtr.Zero, Path.GetTempPath(), ref startup, out var process))
+            {
+                Log("cannot start the launcher: " + Marshal.GetLastWin32Error());
+                return false;
+            }
+            uint waited = WaitForSingleObject(process.Process, 15000);
+            uint code = uint.MaxValue;
+            bool ended = waited == 0 && GetExitCodeProcess(process.Process, out code);
+            CloseHandle(process.Thread);
+            CloseHandle(process.Process);
+            if (ended && code == 0) return true;
+            Log("the launcher did not start the player (" + (ended ? "exit " + code : "no answer in 15 s") + ")");
+            return false;
+        }
+        catch (Exception e)
+        {
+            Log("launcher: " + e.Message);
+            return false;
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -329,6 +489,12 @@ internal static partial class Program
 
     [DllImport("kernel32.dll")]
     static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetExitCodeProcess(IntPtr process, out uint code);
 
     [DllImport("kernel32.dll")]
     static extern IntPtr GetStdHandle(int which);

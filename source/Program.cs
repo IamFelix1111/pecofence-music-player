@@ -73,7 +73,8 @@ internal static partial class Program
     static Deck? active, waiting;
     static int decksMade;
     static int coverNumber;
-    static string homeDir = "", dataDir = "", fenceTag = "0";   // the program's folder; the fence's data folder
+    static string homeDir = "", dataDir = "", fenceId = "", fenceTag = "0";   // the program's folder; the fence's id and its data folder
+    static string language = "";              // PecoFence's display language (zh-CN, zh-TW, …)
     static bool muted, autoPlay;
     static int gone = 30;                     // the player ends after so many seconds without its fence
     static long done;                         // the player: the number of the last command carried out
@@ -129,6 +130,7 @@ internal static partial class Program
         {
             if (args[i] == "--home") homeDir = args[i + 1];
             if (args[i] == "--data") dataDir = args[i + 1];
+            if (args[i] == "--language") language = args[i + 1];
             if (args[i] == "--gone" && int.TryParse(args[i + 1], out var seconds)) gone = seconds;
         }
         // The player is told both; the fence's script is where the program is and gets the
@@ -139,8 +141,12 @@ internal static partial class Program
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PfMusic");
         try { Directory.CreateDirectory(dataDir); } catch (Exception) { }
         // Six signs of the fence's id: they name its player (`PlayerExe`).
-        fenceTag = Environment.GetEnvironmentVariable("PECOFENCE_FENCE") is { Length: > 0 } id ? id.Replace("-", "")[..6] : Tag(dataDir);
-        Words.Set(Environment.GetEnvironmentVariable("PECOFENCE_LANGUAGE"));
+        fenceId = Environment.GetEnvironmentVariable("PECOFENCE_FENCE") ?? "";
+        fenceTag = fenceId.Length >= 6 ? fenceId.Replace("-", "")[..6] : Tag(dataDir);
+        // Windows' own launcher, which starts the player apart from the fence's job, gives it
+        // none of PecoFence's environment: the fence's script says the language on its command line.
+        language = language.Length > 0 ? language : Environment.GetEnvironmentVariable("PECOFENCE_LANGUAGE") ?? "";
+        Words.Set(language.Length > 0 ? language : null);
         return args.Contains("--player") ? RunPlayer() : RunFence(args);
     }
 

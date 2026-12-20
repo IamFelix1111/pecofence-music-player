@@ -8,6 +8,7 @@ static class Words
     static readonly Dictionary<string, string[]> Table = new()
     {
         ["pick"] = ["Choose music folder…", "选择音乐文件夹…", "選擇音樂資料夾…"],
+        ["title"] = ["Music player", "音乐播放器", "音樂播放器"],
         ["dialogTitle"] = ["Choose the music folder", "选择音乐文件夹", "選擇音樂資料夾"],
         ["noFolder"] = ["No music folder chosen yet", "还没有选音乐文件夹", "還沒有選音樂資料夾"],
         ["noMusic"] = ["No music in this folder", "这个文件夹里没有音乐", "這個資料夾裡沒有音樂"],
