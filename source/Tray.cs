@@ -1,8 +1,9 @@
 // The player's icon in the notification area (the tray): its menu plays or pauses, skips to the
-// next or the previous song, hides the icon (to the hidden icons of the taskbar) or shows it
-// again, and quits the player; a left double-click plays or pauses. The icon belongs to a hidden
-// window of its own, on a thread with a message loop; what the menu does is what the fence's
-// rows do (`Toggle`, `Next`, `Previous`), and the tooltip says what is on.
+// next or the previous song, and quits the player; a left double-click plays or pauses. The
+// icon belongs to a hidden window of its own, on a thread with a message loop; what the menu
+// does is what the fence's rows do (`Toggle`, `Next`, `Previous`), and the tooltip says what is
+// on. The icon is never hidden by the program: where it sits (on the taskbar, or in the taskbar's
+// hidden icons opened by its chevron) is Windows' setting ("选择哪些图标显示在任务栏上").
 
 using System.Runtime.InteropServices;
 
@@ -18,8 +19,7 @@ internal static partial class Program
     const int WM_RBUTTONUP = 0x0205, WM_CONTEXTMENU = 0x007B, WM_LBUTTONDBLCLK = 0x0203;
 
     const int NIM_ADD = 0, NIM_MODIFY = 1, NIM_DELETE = 2;
-    const int NIF_MESSAGE = 0x1, NIF_ICON = 0x2, NIF_TIP = 0x4, NIF_STATE = 0x8;
-    const int NIS_HIDDEN = 0x1;
+    const int NIF_MESSAGE = 0x1, NIF_ICON = 0x2, NIF_TIP = 0x4;
     const uint MF_STRING = 0x0, MF_GRAYED = 0x1, MF_SEPARATOR = 0x800;
     const uint TPM_RETURNCMD = 0x0100, TPM_NONOTIFY = 0x0080, TPM_RIGHTBUTTON = 0x0002;
 
@@ -27,7 +27,6 @@ internal static partial class Program
     static IntPtr trayIcon;               // the picture of the icon
     static WndProc? trayProc;             // held: the window class keeps a pointer to it
     static uint taskbarCreated;           // the message Explorer sends when it starts again
-    static bool trayHidden;               // the icon was asked into the hidden icons
     static string trayTip = "";           // what the tooltip says now
 
     static void StartTray()
@@ -82,17 +81,7 @@ internal static partial class Program
         data.uCallbackMessage = WM_TRAY;
         data.hIcon = trayIcon;
         data.szTip = trayTip.Length > 0 ? Cut(trayTip) : Cut(Words.Get("title"));
-        bool ok = Shell_NotifyIconW(NIM_ADD, ref data);
-        if (ok && trayHidden)
-        {
-            // Explorer started again: the icon is back as shown; say again that it is hidden.
-            var state = TrayData();
-            state.uFlags = NIF_STATE;
-            state.dwStateMask = NIS_HIDDEN;
-            state.dwState = NIS_HIDDEN;
-            Shell_NotifyIconW(NIM_MODIFY, ref state);
-        }
-        return ok;
+        return Shell_NotifyIconW(NIM_ADD, ref data);
     }
 
     static NOTIFYICONDATAW TrayData() => new()
@@ -169,8 +158,7 @@ internal static partial class Program
         AppendMenuW(menu, MF_STRING | (song ? 0u : MF_GRAYED), (UIntPtr)2, Words.Get("prev"));
         AppendMenuW(menu, MF_STRING | (song ? 0u : MF_GRAYED), (UIntPtr)3, Words.Get("next"));
         AppendMenuW(menu, MF_SEPARATOR, UIntPtr.Zero, null);
-        AppendMenuW(menu, MF_STRING, (UIntPtr)4, Words.Get(trayHidden ? "showTray" : "hideTray"));
-        AppendMenuW(menu, MF_STRING, (UIntPtr)5, Words.Get("quit"));
+        AppendMenuW(menu, MF_STRING, (UIntPtr)4, Words.Get("quit"));
         GetCursorPos(out var at);
         SetForegroundWindow(hWnd);
         uint cmd = TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.X, at.Y, hWnd, IntPtr.Zero);
@@ -181,21 +169,8 @@ internal static partial class Program
             case 1: Toggle(); break;
             case 2: Previous(); break;
             case 3: Next(); break;
-            case 4: SetTrayHidden(!trayHidden); break;
-            case 5: SaveState(); Log("player ends: quit from the tray"); Environment.Exit(0); break;
+            case 4: SaveState(); Log("player ends: quit from the tray"); Environment.Exit(0); break;
         }
-    }
-
-    // Into the hidden icons of the taskbar (where Windows keeps the others), or out of them.
-    static void SetTrayHidden(bool hidden)
-    {
-        trayHidden = hidden;
-        var data = TrayData();
-        data.uFlags = NIF_STATE;
-        data.dwStateMask = NIS_HIDDEN;
-        data.dwState = hidden ? NIS_HIDDEN : 0;
-        bool ok = Shell_NotifyIconW(NIM_MODIFY, ref data);
-        Log("tray: hidden=" + hidden + " ok=" + ok);
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

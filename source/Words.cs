@@ -23,8 +23,6 @@ static class Words
         ["pause"] = ["Pause", "暂停", "暫停"],
         ["playing"] = ["Playing", "播放中", "播放中"],
         ["paused"] = ["Paused", "已暂停", "已暫停"],
-        ["hideTray"] = ["Hide the tray icon", "隐藏托盘图标", "隱藏託盤圖示"],
-        ["showTray"] = ["Show the tray icon", "显示托盘图标", "顯示託盤圖示"],
         ["quit"] = ["Quit the player", "退出播放器", "退出播放器"],
         ["prev"] = ["Previous", "上一首", "上一首"],
         ["next"] = ["Next", "下一首", "下一首"],
