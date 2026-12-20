@@ -9,9 +9,11 @@
 // The player is a second run of this program (`--player`), one for a fence, under a name of the
 // fence's own: what a fence starts is not in the job PecoFence ends with the fence's script, so
 // a fence that is refreshed loses nothing, and the player ends by itself once its fence has not
-// been heard of for half a minute. It plays through Windows' own player (Windows.Media.Playback),
-// so Windows holds a system media session for it: the media keys and the media box at the
-// top-left of the screen show the song and control it, as for any other player.
+// been heard of for seventy seconds (PecoFence runs a script again at most a minute apart). It
+// plays through Windows' own player (Windows.Media.Playback), so Windows holds a system media
+// session for it: the media keys and the media box at the top-left of the screen show the song
+// and control it, as for any other player. It also puts an icon in the notification area (the
+// tray; `Tray.cs`) whose menu plays or pauses, skips, hides the icon and quits.
 //
 // What the two tell each other is in the fence's data folder (`PECOFENCE_DATA`): `now.json` from
 // the player, `commands.txt` and `fence.txt` from the fence.
@@ -75,8 +77,8 @@ internal static partial class Program
     static int coverNumber;
     static string homeDir = "", dataDir = "", fenceId = "", fenceTag = "0";   // the program's folder; the fence's id and its data folder
     static string language = "";              // PecoFence's display language (zh-CN, zh-TW, …)
-    static bool muted, autoPlay;
-    static int gone = 30;                     // the player ends after so many seconds without its fence
+    static bool muted, autoPlay, trayOn;      // trayOn: an icon in the notification area (not for muted tries unless --tray)
+    static int gone = 70;                     // the player ends after so many seconds without its fence (a script runs again at most a minute apart)
     static long done;                         // the player: the number of the last command carried out
     static Timer? saving, watching, talking;  // the place is written down; the players are looked at; the fence is heard and answered
 
@@ -119,13 +121,15 @@ internal static partial class Program
 
     static int Main(string[] args)
     {
-        // For tries: without sound; playing at once; the player not waiting `--gone` seconds
-        // for its fence.
+        // For tries: without sound; playing at once; the tray icon for a muted try; the player
+        // not waiting `--gone` seconds for its fence.
         foreach (var arg in args)
         {
             if (arg == "--muted") muted = true;
             if (arg == "--play") autoPlay = true;
+            if (arg == "--tray") trayOn = true;
         }
+        if (!muted) trayOn = true;
         for (int i = 0; i + 1 < args.Length; i++)
         {
             if (args[i] == "--home") homeDir = args[i + 1];
@@ -168,6 +172,7 @@ internal static partial class Program
         folder = ReadFolder();
         if (folder is not null) _ = Open(folder, autoPlay, true);
         else Screen();                                 // nothing chosen yet: the fence says so
+        if (trayOn) StartTray();
         saving = new Timer(_ => SaveState(), null, 5000, 5000);
         watching = new Timer(Watch, null, 200, 200);
         talking = new Timer(Talk, null, 50, 50);
