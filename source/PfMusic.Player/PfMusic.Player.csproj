@@ -1,0 +1,42 @@
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- PfMusic.Player: the player on its own, without PecoFence and without a fence (build-player.cmd
+       publishes it into ..\out-player). The sources are PfMusic.csproj's; what is set here is what
+       differs. A window program, so that a double-click shows no console window; another name, by
+       which the program knows that it is on its own (`standalone` in Program.cs); and the .NET
+       runtime inside the folder, so that the folder can be copied to another computer as it is
+       (not trimmed: the Windows projection is reached by reflection). -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
+    <WindowsSdkPackageVersion>10.0.26100.68-preview</WindowsSdkPackageVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>PfMusic.Player</AssemblyName>
+    <RootNamespace>PfMusic</RootNamespace>
+    <Version>1.0.0</Version>
+    <Product>音乐播放器（单独版）</Product>
+    <Description>PfMusic 的播放部分，可以单独运行：随机循环播放一个文件夹里的音乐，并向 Windows 登记系统媒体会话。</Description>
+    <Company></Company>
+    <Authors>local</Authors>
+    <ApplicationIcon>..\app.ico</ApplicationIcon>
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <SelfContained>true</SelfContained>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\Program.cs" Link="Program.cs" />
+    <Compile Include="..\Fence.cs" Link="Fence.cs" />
+    <Compile Include="..\Tray.cs" Link="Tray.cs" />
+    <Compile Include="..\FolderDialog.cs" Link="FolderDialog.cs" />
+    <Compile Include="..\Words.cs" Link="Words.cs" />
+  </ItemGroup>
+
+</Project>

@@ -10,6 +10,11 @@
 /source/obj/
 /source/out/
 
+# What build-player.cmd makes: the player on its own, with the .NET runtime inside (over 100 MB).
+/source/PfMusic.Player/bin/
+/source/PfMusic.Player/obj/
+/source/out-player/
+
 # What the player writes while it runs: the folder it plays, the covers it took out of songs.
 /settings.txt
 /cover-*.*

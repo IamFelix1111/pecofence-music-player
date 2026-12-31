@@ -1,3 +1,4 @@
+:: SPDX-License-Identifier: LGPL-3.0-or-later
 @echo off
 rem Builds the player into the folder above this one. The .NET 10 SDK does it (dotnet publish).
 rem The SDK leaves out of the build whatever lies in the folder it publishes to, so it publishes

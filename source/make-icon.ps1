@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Makes app.ico, the player's icon (what the fence's script dialog and Windows' media box show):
 # a blue rounded square with a white note, in the sizes Windows uses. Run once; app.ico is kept.
 param([string]$Out = (Join-Path $PSScriptRoot 'app.ico'))

@@ -1,24 +1,39 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // PfMusic: a music player for PecoFence script fences, in two parts.
 //
 // The fence's script is the part PecoFence runs (MusicPlayer.cmd runs this program): it shows
 // what the player writes in the fence's data folder as the rows of the fence, and what a click
 // on a button, or the progress slider let go, sends on standard input (`next`, `toggle`,
 // `prev`, `pick`, `seek:0.3700`) it writes to the player as a command. It starts the player
-// when there is none, and tells it each second that the fence is still there.
+// when there is none, says while there is none that it is not on, and tells it each second
+// that the fence is still there. Quit by hand (`quit.txt`, below), the player is not started
+// again: the fence says it is not on and has a button (`start`) that starts it, playing.
 //
 // The player is a second run of this program (`--player`), one for a fence, under a name of the
 // fence's own: what a fence starts is not in the job PecoFence ends with the fence's script, so
-// a fence that is refreshed loses nothing, and the player ends by itself once its fence has not
-// been heard of for seventy seconds (PecoFence runs a script again at most a minute apart). It
-// plays through Windows' own player (Windows.Media.Playback), so Windows holds a system media
+// a fence that is refreshed loses nothing. The player ends by itself a few seconds after its
+// fence was deleted (seen in PecoFence's configuration) or after PecoFence was closed (its
+// program is gone), or once its fence has not been heard of for seventy seconds (PecoFence
+// runs a script again at most a minute apart), and when it is quit from its tray it stays quit.
+// It plays through Windows' own player (Windows.Media.Playback), so Windows holds a system media
 // session for it: the media keys and the media box at the top-left of the screen show the song
 // and control it, as for any other player. It also puts an icon in the notification area (the
-// tray; `Tray.cs`) whose menu plays or pauses, skips, hides the icon and quits.
+// tray; `Tray.cs`) whose menu plays or pauses, skips and quits; the icon goes when it ends.
+//
+// On its own (PfMusic.Player, built from these sources by build-player.cmd; or this program
+// started with `--standalone`): the player with no fence. It starts paused where it stopped, asks
+// for a music folder itself the first time, is controlled by the media keys and its tray's menu
+// (which chooses or opens the music folder too), is the only one for a data folder -- a second
+// start hands it `--toggle`, `--next`, `--prev` or `--quit`, or just ends -- and ends only when
+// it is asked to. Its data folder is `%LOCALAPPDATA%\PfMusic`: nothing to do with a fence's.
 //
 // What the two tell each other is in the fence's data folder (`PECOFENCE_DATA`): `now.json` from
-// the player, `commands.txt` and `fence.txt` from the fence.
+// the player, `commands.txt` and `fence.txt` from the fence, `quit.txt` from a player that was
+// quit by hand.
 
+using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
 using Windows.Media;
@@ -35,6 +50,9 @@ internal static partial class Program
 {
     // What Windows plays by itself, and with the "Web Media Extensions" (.ogg, .oga, .opus).
     static readonly string[] Sound = [".mp3", ".m4a", ".m4b", ".aac", ".wav", ".flac", ".ogg", ".oga", ".opus", ".wma", ".weba", ".mka"];
+    // Sound files this program cannot put on at all: Windows' player reads none of them, and no
+    // component of the Store adds them. Counted when a folder is read, and said so (`SkippedText`).
+    static readonly string[] Others = [".aif", ".aiff", ".ape", ".wv", ".tak", ".tta", ".dsf", ".dff", ".ac3", ".dts", ".amr", ".ra", ".mpc", ".shn", ".spx"];
     static readonly string[] Picture = [".jpg", ".jpeg", ".png", ".webp"];
     // A picture with such a name in a song's folder stands for the folder's music.
     static readonly string[] CoverName = ["cover", "folder", "front", "album", "artwork"];
@@ -58,6 +76,9 @@ internal static partial class Program
     static int current = -1;                  // in `songs`: the song on
     static int hIndex = -1;                   // where in `history` we are
     static string? notice;                    // a line under the buttons
+    static string? missing;                   // the component of the Store the folder's songs need and this computer lacks (`ComponentWanted`), else null
+    static string? skipped;                   // the files of formats this program cannot play, as a line (`SkippedText`), else null
+    static readonly Dictionary<string, int> others = new(StringComparer.OrdinalIgnoreCase);   // counted by `Scan`: files of the formats in `Others`
     static int failures;
     static int epoch;                         // one load at a time: an older one gives way
     static int prefetches;                    // the same for the decks that open songs ahead
@@ -67,7 +88,6 @@ internal static partial class Program
     static long lastScreen;
     static long begun;                        // the start of this program, in tick counts
     static long holdUntil;                    // no song decoded elsewhere is opened before then (`HoldUntil`)
-    static int retried;                       // a song that would not play just after the start was put on once more
 
     // The players, made when there is a song to put in one: a fence without a folder is not in
     // Windows' list of players. `active` plays; `waiting` has the song that comes next open in
@@ -78,8 +98,10 @@ internal static partial class Program
     static string homeDir = "", dataDir = "", fenceId = "", fenceTag = "0";   // the program's folder; the fence's id and its data folder
     static string language = "";              // PecoFence's display language (zh-CN, zh-TW, …)
     static bool muted, autoPlay, trayOn;      // trayOn: an icon in the notification area (not for muted tries unless --tray)
+    static bool standalone;                  // the player on its own (`PfMusic.Player`, or --standalone): no fence, so it ends only when it is asked to
     static int gone = 70;                     // the player ends after so many seconds without its fence (a script runs again at most a minute apart)
     static long done;                         // the player: the number of the last command carried out
+    static bool doneTold;                     // the fence said that number when it started this player
     static Timer? saving, watching, talking;  // the place is written down; the players are looked at; the fence is heard and answered
 
     // A song: its file, and what it is called: the file's name (its underscores read as spaces)
@@ -115,6 +137,7 @@ internal static partial class Program
         public long PausedSince;          // when `Watch` first saw it paused (tick count); 0: not
         public bool ToldPlaying;          // its song's details were told to Windows since it began to play
         public long FailedAt;             // when its song last failed (tick count)
+        public bool Retried;              // its song was put on once more after it would not play (once for a song)
 
         public Deck() : this(++decksMade) { }
     }
@@ -123,6 +146,7 @@ internal static partial class Program
     {
         // For tries: without sound; playing at once; the tray icon for a muted try; the player
         // not waiting `--gone` seconds for its fence.
+        string told = "";              // `--fence`: the fence's id as the fence's script tells it to the player
         foreach (var arg in args)
         {
             if (arg == "--muted") muted = true;
@@ -135,8 +159,15 @@ internal static partial class Program
             if (args[i] == "--home") homeDir = args[i + 1];
             if (args[i] == "--data") dataDir = args[i + 1];
             if (args[i] == "--language") language = args[i + 1];
+            if (args[i] == "--fence") told = args[i + 1];
             if (args[i] == "--gone" && int.TryParse(args[i + 1], out var seconds)) gone = seconds;
+            if (args[i] == "--done" && long.TryParse(args[i + 1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var carried)) { done = carried; doneTold = true; }
         }
+        // The player on its own: the program built as PfMusic.Player (it knows itself by that
+        // name), or this one started with `--standalone` (for tries). Nobody starts it for a
+        // fence, so it does not end when a fence or PecoFence is gone, and it asks for its music
+        // folder itself.
+        standalone = Assembly.GetEntryAssembly()?.GetName().Name == "PfMusic.Player" || args.Contains("--standalone");
         // The player is told both; the fence's script is where the program is and gets the
         // fence's data folder from PecoFence.
         homeDir = homeDir.Length > 0 ? homeDir : AppContext.BaseDirectory;
@@ -144,14 +175,42 @@ internal static partial class Program
             : Environment.GetEnvironmentVariable("PECOFENCE_DATA") is { Length: > 0 } place ? place
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PfMusic");
         try { Directory.CreateDirectory(dataDir); } catch (Exception) { }
-        // Six signs of the fence's id: they name its player (`PlayerExe`).
+        // Six signs of the fence's id: they name its player (`PlayerExe`). The player, started by
+        // Windows' own launcher, has none of PecoFence's environment: its fence's id is told it
+        // on its command line (`--fence`, to look whether its fence still is).
         fenceId = Environment.GetEnvironmentVariable("PECOFENCE_FENCE") ?? "";
         fenceTag = fenceId.Length >= 6 ? fenceId.Replace("-", "")[..6] : Tag(dataDir);
+        if (fenceId.Length == 0) fenceId = told;
         // Windows' own launcher, which starts the player apart from the fence's job, gives it
         // none of PecoFence's environment: the fence's script says the language on its command line.
         language = language.Length > 0 ? language : Environment.GetEnvironmentVariable("PECOFENCE_LANGUAGE") ?? "";
+        // On its own there is no PecoFence to say the language: Windows' own is taken.
+        if (standalone && language.Length == 0) language = CultureInfo.CurrentUICulture.Name;
         Words.Set(language.Length > 0 ? language : null);
-        return args.Contains("--player") ? RunPlayer() : RunFence(args);
+        return standalone ? Alone(args) : args.Contains("--player") ? RunPlayer() : RunFence(args);
+    }
+
+    // The player on its own. One at a time for a data folder: a second start, given a word of
+    // command (`--toggle`, `--next`, `--prev`, `--quit`), hands it to the one that runs and ends;
+    // without one it just ends. Given such a word when none runs, `--quit` starts nothing, and the
+    // others start one that plays (what "play or pause" means with nothing on).
+    static Mutex? aloneGate;          // held as long as the player runs: its name says "one at a time"
+
+    static int Alone(string[] args)
+    {
+        aloneGate = new Mutex(true, "Local\\PfMusic.Player." + fenceTag, out bool first);
+        var words = args.Where(arg => arg is "--toggle" or "--next" or "--prev" or "--quit").ToArray();
+        if (!first)
+        {
+            if (words.Length == 0) return 0;
+            var view = ReadView();
+            sent = view?.Done ?? CommandsSoFar();         // numbered on from what the player carried out
+            foreach (var word in words) Send(word[2..]);
+            return 0;
+        }
+        if (words.Contains("--quit")) return 0;
+        if (words.Length > 0) autoPlay = true;
+        return RunPlayer();
     }
 
     static string Tag(string text)
@@ -168,9 +227,17 @@ internal static partial class Program
         begun = Environment.TickCount64;
         playerBegan = Awake();
         holdUntil = HoldUntil();
-        Log("player begins" + (holdUntil > begun ? " (right after another run: such songs wait)" : ""));
+        // What lies in `commands.txt` up to what the last player carried out is not for this one
+        // (the fence says that number when it starts a player; begun by hand, everything in the
+        // file is taken as the last one's). Before 2026-12-25 a player that began again replayed
+        // every click since the file began: songs skipped, playback toggled as often as it says.
+        if (!doneTold) done = Math.Max(done, CommandsSoFar());
+        Log("player begins" + (holdUntil > begun ? " (right after another run: such songs wait)" : "") + "; commands up to " + done + " are the last one's");
+        // A player that runs was not quit by hand: what says so (`Hold`) is over.
+        try { File.Delete(QuitPath); } catch (Exception) { }
         folder = ReadFolder();
         if (folder is not null) _ = Open(folder, autoPlay, true);
+        else if (standalone) PickFolder();            // alone, nobody chooses for it: it asks (cancelled, its tray's menu asks again)
         else Screen();                                 // nothing chosen yet: the fence says so
         if (trayOn) StartTray();
         saving = new Timer(_ => SaveState(), null, 5000, 5000);
@@ -225,17 +292,28 @@ internal static partial class Program
             }
             string why = e.ErrorMessage;
             try { why += $" [{e.Error}]"; } catch (Exception) { }
-            // A song that fails seconds after this program began, just after another one of it
-            // ended, ran into what `HoldUntil` tells of (over by now): the same song once more,
-            // from where it was, and nothing in the fence about it.
             int index;
             bool go;
             lock (Gate) { index = current; go = playing; }
-            if (index >= 0 && now - begun < 20_000 && Interlocked.Exchange(ref retried, 1) == 0)
+            // The same song once more, from where it was, once for a song. What fails so is, as a
+            // rule, no bad file: Windows' decoder for .ogg and the like goes five seconds after a
+            // program that used it ended -- this one begun again just after another run of it, or
+            // another player of this program that was quit (it is "on its own" since 2026-12-30) --
+            // and takes whatever has such a song open then (over by now: `HoldUntil` keeps a new
+            // player from opening such a song before). A song that is no good fails a second time
+            // and is skipped then; the first time nothing is shown.
+            if (index >= 0 && ReferenceEquals(deck, active) && !deck.Retried)
             {
+                deck.Retried = true;
                 double at = deck.Player.PlaybackSession.Position.TotalSeconds;
-                Log(deck.Song?.Path + " would not play just after the start (" + why + "); put on once more");
-                Task.Run(() => Load(index, go, double.IsNaN(at) || at < 0 ? 0 : at));
+                if (double.IsNaN(at) || at < 0) at = 0;
+                Log(deck.Song?.Path + " would not play (" + why + "); put on once more");
+                Empty(deck);                             // let go of what would not play first
+                Task.Run(() => Load(index, go, at));
+                // Not open again four seconds after -- the decoder is slow to come back, or the song is no
+                // good and the second failure was taken for an echo of the first (`FailedAt`): it counts as a
+                // song that would not play, and the next one is put on.
+                Task.Delay(4000).ContinueWith(_ => Onwards(deck, index), TaskScheduler.Default);
                 return;
             }
             Failed(why);
@@ -302,7 +380,18 @@ internal static partial class Program
             deck.PausedSince = 0;
             Log($"player {deck.Number}: {state}");
         }
-        if (!ReferenceEquals(deck, active)) return;
+        if (!ReferenceEquals(deck, active))
+        {
+            // Only the deck that holds the session sounds; the other one keeps the next song
+            // open, paused. Were it playing all the same (Windows' player kept an earlier ask to
+            // play, see `Empty`), it is stopped here.
+            if (state == MediaPlaybackState.Playing)
+            {
+                try { deck.Player.Pause(); } catch (Exception) { }
+                Log($"player {deck.Number} was playing without the session: paused");
+            }
+            return;
+        }
         lock (Gate)
         {
             if (state == MediaPlaybackState.Playing)
@@ -349,9 +438,12 @@ internal static partial class Program
         if (ReferenceEquals(deck, active)) Screen();
     }
 
-    // `deck` has nothing in it, and finds out nothing more about what it had.
+    // `deck` has nothing in it, and finds out nothing more about what it had. It is stopped
+    // first: a play asked for while its song was still opening outlives that song in Windows'
+    // player, and the next song put here (the one opened ahead) would begin to play by itself.
     static void Empty(Deck deck)
     {
+        Log($"player {deck.Number} emptied: was {deck.State}, open={deck.Open}, song={deck.Song?.Name ?? "none"}");
         deck.Song = null;
         deck.Open = false;
         deck.Start = 0;
@@ -359,6 +451,8 @@ internal static partial class Program
         deck.State = MediaPlaybackState.None;
         deck.PausedSince = 0;
         deck.ToldPlaying = false;
+        deck.Retried = false;
+        try { deck.Player.Pause(); } catch (Exception) { }
         try { deck.Player.Source = null; } catch (Exception) { }
     }
 
@@ -402,6 +496,8 @@ internal static partial class Program
             songs.AddRange(found);
             cut = part;
             scanning = false;
+            missing = ComponentWanted(found, ExtensionInstalled());
+            skipped = SkippedText(others);
         }
         Screen();
         if (found.Count == 0) return;
@@ -422,6 +518,7 @@ internal static partial class Program
     static (List<Song>, bool) Scan(string root)
     {
         var found = new List<Song>();
+        others.Clear();
         var pending = new Queue<(string Path, int Depth)>();
         pending.Enqueue((root, 0));
         int folders = 0, read = 0;
@@ -446,6 +543,8 @@ internal static partial class Program
                         found.Add(new Song(entry));
                         if (found.Count >= MaxSongs) return (InOrder(found), true);
                     }
+                    else if (Others.Contains(Path.GetExtension(entry), StringComparer.OrdinalIgnoreCase))
+                        others[Path.GetExtension(entry).ToLowerInvariant()] = others.TryGetValue(Path.GetExtension(entry), out int before) ? before + 1 : 1;
                 }
                 catch (Exception) { }
             }
@@ -488,6 +587,7 @@ internal static partial class Program
             return;
         }
         var deck = Playing();
+        Log($"player {deck.Number} loads {song.Name}: play={play}");
         // Two songs opening at once take the longer for it: what the other player was opening
         // ahead, and is not what is wanted now, is dropped.
         if (waiting is { Open: false, Song: not null } busy) Empty(busy);
@@ -498,6 +598,7 @@ internal static partial class Program
         deck.State = MediaPlaybackState.None;
         deck.PausedSince = 0;
         deck.ToldPlaying = false;
+        deck.Retried = false;
         Screen();
         try
         {
@@ -540,8 +641,10 @@ internal static partial class Program
             waiting = old;
             failures = 0;
         }
+        Log($"player {deck.Number} takes over from player {(old is null ? 0 : old.Number)}: play={play}");
         var player = deck.Player;
         deck.PausedSince = 0;
+        deck.Retried = false;
         player.CommandManager.IsEnabled = true;        // its media session begins
         if (at > 1) player.Position = TimeSpan.FromSeconds(at);
         if (play) player.Play();
@@ -593,7 +696,9 @@ internal static partial class Program
             deck.Open = false;
             deck.Start = 0;
             deck.State = MediaPlaybackState.None;
+            Log($"player {deck.Number} opens {song.Name} ahead");
             deck.Player.Source = item;                 // opens it, and plays nothing
+            try { deck.Player.Pause(); } catch (Exception) { }   // said to Windows' player too, whatever it kept of an earlier ask to play
             if (!song.Described) _ = Describe(deck, file, song);
         }
         catch (Exception e)
@@ -781,6 +886,20 @@ internal static partial class Program
         if (next >= 0) _ = Load(next, true, 0);
     }
 
+    // Four seconds after a song was put on once more and is not open again: a song that would not
+    // play, and the next one is put on (playing, or paused as it was).
+    static void Onwards(Deck deck, int index)
+    {
+        try
+        {
+            lock (Gate) { if (current != index || !ReferenceEquals(active, deck)) return; }
+            if (deck.Open) return;
+            Log(deck.Song?.Path + " did not come back in four seconds: on to another");
+            Failed("did not come back in four seconds");
+        }
+        catch (Exception e) { Log("onwards: " + e.Message); }
+    }
+
     static void Previous()
     {
         int index;
@@ -803,6 +922,7 @@ internal static partial class Program
             live = playing;
             playing = !live;                           // `Watch` puts it right if the player does not follow
         }
+        Log($"toggle on player {deck.Number}: live={live}, open={deck.Open}");
         if (live)
         {
             deck.Player.Pause();
@@ -866,12 +986,61 @@ internal static partial class Program
         if (song is not null) Skip(song, new Exception(message));
     }
 
-    // A folder the fence chose (`ChooseFolder`): remembered as this fence's, and played at once.
+    // A folder the fence chose (`ChooseFolder`, the tray's menu): remembered as this fence's, and
+    // played at once. Chosen just now, with songs this computer cannot put on for want of a
+    // component of the Store: its page is opened at once (at a start it is not, that would come
+    // every time; the fence's row and the tray's menu item open it).
     static async Task SetFolder(string chosen)
     {
         WriteFolder(chosen);
         lock (Gate) folder = chosen;
         await Open(chosen, true, false);
+        if (missing is not null) OpenStorePage();
+    }
+
+    // The component of the Store that `found` needs and this computer lacks, or null: the songs
+    // read by another program (`Elsewhere`) are read by "Web Media Extensions" (Microsoft's, free).
+    static string? ComponentWanted(List<Song> found, bool installed) =>
+        !installed && found.Any(song => Elsewhere(song.Path)) ? Words.Get("webMedia") : null;
+
+    // What was left out of a folder, as a line; nothing when nothing was.
+    static string? SkippedText(Dictionary<string, int> counted) =>
+        counted.Count == 0 ? null
+        : Words.Get("skippedFormats") + string.Join(", ", counted.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase).Select(pair => pair.Key + " ×" + pair.Value));
+
+    // Whether "Web Media Extensions" is installed for this user: without it Windows' player reads no
+    // .ogg, .oga, .opus or .weba. What the user has installed from the Store is listed in the
+    // registry, where any program may read. Not known (no such list): taken as installed, so that
+    // nothing is asked for on a guess.
+    static bool ExtensionInstalled()
+    {
+        try
+        {
+            using var packages = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages");
+            if (packages is null) return true;
+            foreach (string name in packages.GetSubKeyNames())
+                if (name.StartsWith("Microsoft.WebMediaExtensions_", StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+        catch (Exception) { return true; }
+    }
+
+    // The Store's page of "Web Media Extensions", where it is installed with a click. Without the
+    // Store (its link opens nothing): its page on the web. A muted try says so and opens nothing.
+    static void OpenStorePage()
+    {
+        try
+        {
+            if (muted) { Log("would open the Store's page of " + Words.Get("webMedia")); return; }
+            Process.Start(new ProcessStartInfo("ms-windows-store://pdp?productid=9n5tdp8vcmhs&mode=full") { UseShellExecute = true });
+            Log("opened the Store's page of " + Words.Get("webMedia"));
+        }
+        catch (Exception e)
+        {
+            Log("cannot open the Store (" + e.Message + "): its page on the web");
+            try { Process.Start(new ProcessStartInfo("https://apps.microsoft.com/detail/9n5tdp8vcmhs") { UseShellExecute = true }); }
+            catch (Exception e2) { Log("cannot open the page: " + e2.Message); }
+        }
     }
 
     // What is on, for the fence: written whole each time it changes (`View`, `WriteView`).
@@ -896,7 +1065,7 @@ internal static partial class Program
             if (double.IsNaN(all) || double.IsInfinity(all) || all < 0) all = 0;
             view = new View(++version, folder, scanning, songs.Count, notice, cut, deck?.Song is not null,
                 deck?.Song?.Title ?? "", deck?.Song?.Sub ?? "", deck?.Song?.Path ?? "", deck?.Song?.Cover,
-                deck?.Open == true, playing, at, all, carried);
+                deck?.Open == true, playing, at, all, carried, missing, skipped);
         }
         WriteView(view);
     }
@@ -1033,6 +1202,15 @@ internal static partial class Program
                 "track=" + track + "\nposition=" + at.ToString("F1", CultureInfo.InvariantCulture) + "\n", new UTF8Encoding(false));
         }
         catch (Exception) { }
+    }
+
+    // `quit.txt` says the player was quit by hand (the tray's menu). The fence's script, which
+    // would start a player ten seconds after none is on, starts none while it is there. It goes
+    // when a player begins (none that runs was quit) or when the fence's start button is used.
+    static void Hold()
+    {
+        try { File.WriteAllText(QuitPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) + "\n", new UTF8Encoding(false)); }
+        catch (Exception) { Log("cannot write quit.txt: the player will be started again"); }
     }
 
     // player.log, in the fence's data folder: what went wrong.

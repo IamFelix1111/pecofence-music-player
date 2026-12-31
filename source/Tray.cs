@@ -1,10 +1,13 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // The player's icon in the notification area (the tray): its menu plays or pauses, skips to the
-// next or the previous song, and quits the player; a left double-click plays or pauses. The
-// icon belongs to a hidden window of its own, on a thread with a message loop; what the menu
-// does is what the fence's rows do (`Toggle`, `Next`, `Previous`), and the tooltip says what is
-// on. The icon is never hidden by the program: where it sits (on the taskbar, or in the taskbar's
-// hidden icons opened by its chevron) is Windows' setting ("选择哪些图标显示在任务栏上").
+// next or the previous song, chooses or opens the music folder, and quits the player; a left
+// double-click plays or pauses. The icon belongs to a hidden window of its own, on a thread with
+// a message loop; what the menu does is what the fence's rows do (`Toggle`, `Next`, `Previous`,
+// `PickFolder`), and the tooltip says what is on. The icon is never hidden by the program: where
+// it sits (on the taskbar, or in the taskbar's hidden icons opened by its chevron) is Windows'
+// setting ("选择哪些图标显示在任务栏上").
 
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace PfMusic;
@@ -63,6 +66,7 @@ internal static partial class Program
             bool added = TrayAdd();
             Log("tray: icon added=" + added);
             if (!added) return;
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => TrayRemove();   // the player ends by itself: the icon goes with it
             SetTimer(trayWindow, (IntPtr)1, 600, IntPtr.Zero);
             UpdateTrayTooltip();
             while (GetMessageW(out var msg, IntPtr.Zero, 0, 0) > 0)
@@ -82,6 +86,14 @@ internal static partial class Program
         data.hIcon = trayIcon;
         data.szTip = trayTip.Length > 0 ? Cut(trayTip) : Cut(Words.Get("title"));
         return Shell_NotifyIconW(NIM_ADD, ref data);
+    }
+
+    // Without this the icon stays in the tray as a ghost until the pointer passes over it.
+    static void TrayRemove()
+    {
+        if (trayWindow == IntPtr.Zero) return;
+        var data = TrayData();
+        Shell_NotifyIconW(NIM_DELETE, ref data);
     }
 
     static NOTIFYICONDATAW TrayData() => new()
@@ -158,6 +170,14 @@ internal static partial class Program
         AppendMenuW(menu, MF_STRING | (song ? 0u : MF_GRAYED), (UIntPtr)2, Words.Get("prev"));
         AppendMenuW(menu, MF_STRING | (song ? 0u : MF_GRAYED), (UIntPtr)3, Words.Get("next"));
         AppendMenuW(menu, MF_SEPARATOR, UIntPtr.Zero, null);
+        AppendMenuW(menu, MF_STRING, (UIntPtr)5, Words.Get("pick"));
+        AppendMenuW(menu, MF_STRING | (view?.Folder is { Length: > 0 } ? 0u : MF_GRAYED), (UIntPtr)6, Words.Get("open"));
+        if (view?.Needs is { Length: > 0 })
+        {
+            AppendMenuW(menu, MF_SEPARATOR, UIntPtr.Zero, null);
+            AppendMenuW(menu, MF_STRING, (UIntPtr)7, Words.Get("install") + " " + view.Needs);
+        }
+        AppendMenuW(menu, MF_SEPARATOR, UIntPtr.Zero, null);
         AppendMenuW(menu, MF_STRING, (UIntPtr)4, Words.Get("quit"));
         GetCursorPos(out var at);
         SetForegroundWindow(hWnd);
@@ -169,8 +189,27 @@ internal static partial class Program
             case 1: Toggle(); break;
             case 2: Previous(); break;
             case 3: Next(); break;
-            case 4: SaveState(); Log("player ends: quit from the tray"); Environment.Exit(0); break;
+            case 4: Quit("quit from the tray"); break;
+            case 5: PickFolder(); break;
+            case 6: OpenFolder(); break;
+            case 7: OpenStorePage(); break;
         }
+    }
+
+    // Asks for the music folder, as the fence's button does: what is chosen is played at once.
+    static void PickFolder()
+    {
+        string? chosen = FolderDialog.Pick(Words.Get("dialogTitle"), folder);
+        if (chosen is not null) _ = SetFolder(chosen);
+    }
+
+    // The music folder in Explorer.
+    static void OpenFolder()
+    {
+        string? where = folder;
+        if (where is null || !Directory.Exists(where)) return;
+        try { Process.Start(new ProcessStartInfo(where) { UseShellExecute = true }); }
+        catch (Exception e) { Log("cannot open the folder: " + e.Message); }
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]

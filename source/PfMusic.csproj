@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: LGPL-3.0-or-later -->
 <Project Sdk="Microsoft.NET.Sdk">
 
   <!-- PfMusic, the music player of a PecoFence script fence. build.cmd publishes it into the
@@ -25,6 +26,9 @@
          Microsoft.Windows.SDK.NET.dll stays whole (27 MB). A later .NET may run it too. -->
     <RollForward>LatestMajor</RollForward>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <!-- PfMusic.Player (the player on its own) is built from a folder inside this one; what its
+         builds make there is not part of these sources. -->
+    <DefaultItemExcludes>$(DefaultItemExcludes);PfMusic.Player/**</DefaultItemExcludes>
   </PropertyGroup>
 
 </Project>

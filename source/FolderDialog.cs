@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LGPL-3.0-or-later
 // Windows' folder dialog (the one Windows Forms' FolderBrowserDialog shows) through
 // IFileOpenDialog, so the program needs nothing beyond .NET itself.
 
