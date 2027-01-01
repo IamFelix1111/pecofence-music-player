@@ -1,0 +1,48 @@
+# A tag makes a release: v1.2.3 is a stable one, a tag with a dash in it (v1.2.3-pre.1,
+# v1.2.3-beta.2, v1.2.3-rc) is a pre-release (GitHub shows it as such and keeps it off
+# "latest"). Both editions are built and packed: the fence's (MusicPlayer.cmd with the six
+# files build.cmd copies) and the player on its own (everything it needs, with 使用说明.md).
+name: release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - name: Build both editions
+        run: |
+          dotnet publish source/PfMusic.csproj -c Release -r win-x64 --self-contained false -o build/fence
+          dotnet publish source/PfMusic.Player/PfMusic.Player.csproj -c Release -o build/player
+      - name: Pack
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force build/zfence | Out-Null
+          Copy-Item MusicPlayer.cmd build/zfence/
+          foreach ($f in 'PfMusic.exe','PfMusic.dll','PfMusic.deps.json','PfMusic.runtimeconfig.json','WinRT.Runtime.dll','Microsoft.Windows.SDK.NET.dll') {
+            Copy-Item "build/fence/$f" build/zfence/
+          }
+          Copy-Item README.md,LICENSE build/zfence/
+          Compress-Archive -Path build/zfence/* -DestinationPath build/PfMusic-fence-win-x64.zip
+          Copy-Item 使用说明.md,LICENSE build/player/
+          Compress-Archive -Path build/player/* -DestinationPath build/PfMusic-player-win-x64.zip
+          Get-ChildItem build/*.zip
+      - name: Publish the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $words = @('release','create',$env:TAG,
+            'build/PfMusic-fence-win-x64.zip','build/PfMusic-player-win-x64.zip',
+            '--title',$env:TAG,'--generate-notes')
+          if ($env:TAG -like '*-*') { $words += '--prerelease' }
+          gh @words
