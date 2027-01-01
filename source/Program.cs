@@ -274,7 +274,12 @@ internal static partial class Program
         session.NaturalDurationChanged += (_, _) => Opened(deck);
         session.PositionChanged += (_, _) =>
         {
-            if (ReferenceEquals(deck, active) && Environment.TickCount64 - lastScreen >= 1000) Screen();
+            if (!ReferenceEquals(deck, active)) return;
+            // MediaPlayer alone tells Windows where the song is only now and then (about every six
+            // seconds), so anything that reads the session — the 正在播放 fence's bar, the media
+            // flyout — lags after an outside seek. Tell it at once, wherever the move came from.
+            TellTime(deck);
+            if (Environment.TickCount64 - lastScreen >= 1000) Screen();
         };
         player.MediaOpened += (_, _) => Opened(deck);
         player.MediaEnded += (_, _) => { if (ReferenceEquals(deck, active)) Task.Run(Next); };
